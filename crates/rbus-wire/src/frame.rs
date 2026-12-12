@@ -5,17 +5,23 @@
 //! | u32 payload_len | u32 len + topic | u32 len + reply_topic | [5 x u64] | u16 0xAAAA
 //! ```
 //!
-//! All integers are big-endian and strings carry no NUL. The five `u64`
-//! timestamps exist only when the peer was built with `MSG_ROUNDTRIP_TIME`,
-//! which makes the fixed part 72 bytes instead of 32. We always send 32-byte
-//! headers and accept both.
+//! All integers are big-endian. Topic lengths count bytes, and topics have no
+//! terminator on the wire. The optional five `u64` timestamps used by peers built
+//! with `MSG_ROUNDTRIP_TIME` make the fixed part 72 bytes instead of 32. Both
+//! decoders accept either form. Encoding uses a 32-byte fixed part when
+//! `roundtrip` is `None` and a 72-byte fixed part when it contains timestamps, so
+//! re-encoding a decoded frame preserves its fixed header form.
 
 use std::fmt;
+use std::ops::Range;
 
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::error::{Error, Result};
 use crate::limits::Limits;
+
+mod raw;
+pub use raw::{RawFrame, RawHeader};
 
 /// Start and end marker of every header.
 pub const MARKER: u16 = 0xAAAA;
@@ -170,60 +176,16 @@ impl Header {
     /// Decodes a complete header. `bytes` must hold at least the header length
     /// announced in its preamble; returns the header and the payload length.
     pub fn decode(bytes: &[u8]) -> Result<(Header, usize)> {
-        let header_len = Self::peek_len(bytes)?;
-        let b = bytes.get(..header_len).ok_or(Error::Truncated("header"))?;
-        let marker = be_u16(b, header_len - 2);
-        if marker != MARKER {
-            return Err(Error::BadMarker { found: marker });
-        }
-        let mut pos = 22;
-        // Returns the string and its length on the wire. A topic that isn't
-        // UTF-8 is kept lossily: it matches no route, so nothing answers it.
-        let string = |pos: &mut usize| -> Result<(String, usize)> {
-            let len_end = *pos + 4;
-            if len_end > header_len - 2 {
-                return Err(Error::BadHeaderLength(header_len));
-            }
-            let len = be_u32(b, *pos) as usize;
-            if len >= MAX_TOPIC_LEN {
-                return Err(Error::TopicTooLong(len));
-            }
-            let end = len_end
-                .checked_add(len)
-                .filter(|&e| e <= header_len - 2)
-                .ok_or(Error::BadHeaderLength(header_len))?;
-            let s = String::from_utf8_lossy(&b[len_end..end]).into_owned();
-            *pos = end;
-            Ok((s, len))
-        };
-        let (topic, topic_len) = string(&mut pos)?;
-        let (reply_topic, reply_len) = string(&mut pos)?;
-        // The fixed part, from the lengths on the wire: lossy decoding can
-        // make the strings longer than their bytes.
-        let fixed = header_len
-            .checked_sub(topic_len + reply_len)
-            .ok_or(Error::BadHeaderLength(header_len))?;
-        let roundtrip = match fixed {
-            FIXED_HEADER_LEN => None,
-            FIXED_HEADER_LEN_ROUNDTRIP => {
-                let mut ts = [0u64; 5];
-                for (i, t) in ts.iter_mut().enumerate() {
-                    let at = pos + i * 8;
-                    *t = u64::from_be_bytes(b[at..at + 8].try_into().expect("8 bytes"));
-                }
-                Some(ts)
-            }
-            _ => return Err(Error::BadHeaderLength(header_len)),
-        };
+        let parsed = parse_header(bytes)?;
         let header = Header {
-            seq: be_u32(b, 6),
-            flags: Flags(be_u32(b, 10)),
-            control_data: be_u32(b, 14),
-            topic,
-            reply_topic,
-            roundtrip,
+            seq: parsed.seq,
+            flags: parsed.flags,
+            control_data: parsed.control_data,
+            topic: String::from_utf8_lossy(&bytes[parsed.topic]).into_owned(),
+            reply_topic: String::from_utf8_lossy(&bytes[parsed.reply_topic]).into_owned(),
+            roundtrip: parsed.roundtrip,
         };
-        Ok((header, be_u32(b, 18) as usize))
+        Ok((header, parsed.payload_len))
     }
 
     /// Validates the 6-byte preamble and returns the full header length.
@@ -245,6 +207,69 @@ impl Header {
         }
         Ok(header_len)
     }
+}
+
+struct ParsedHeader {
+    seq: u32,
+    flags: Flags,
+    control_data: u32,
+    payload_len: usize,
+    topic: Range<usize>,
+    reply_topic: Range<usize>,
+    roundtrip: Option<[u64; 5]>,
+}
+
+fn parse_header(bytes: &[u8]) -> Result<ParsedHeader> {
+    let header_len = Header::peek_len(bytes)?;
+    let b = bytes.get(..header_len).ok_or(Error::Truncated("header"))?;
+    let marker = be_u16(b, header_len - 2);
+    if marker != MARKER {
+        return Err(Error::BadMarker { found: marker });
+    }
+    let mut pos = 22;
+    let topic_range = |pos: &mut usize| -> Result<Range<usize>> {
+        let len_end = *pos + 4;
+        if len_end > header_len - 2 {
+            return Err(Error::BadHeaderLength(header_len));
+        }
+        let len = be_u32(b, *pos) as usize;
+        if len >= MAX_TOPIC_LEN {
+            return Err(Error::TopicTooLong(len));
+        }
+        let end = len_end
+            .checked_add(len)
+            .filter(|&e| e <= header_len - 2)
+            .ok_or(Error::BadHeaderLength(header_len))?;
+        *pos = end;
+        Ok(len_end..end)
+    };
+    let topic = topic_range(&mut pos)?;
+    let reply_topic = topic_range(&mut pos)?;
+    // Use the lengths on the wire, before UTF-8 conversion or NUL truncation.
+    let fixed = header_len
+        .checked_sub(topic.len() + reply_topic.len())
+        .ok_or(Error::BadHeaderLength(header_len))?;
+    let roundtrip = match fixed {
+        FIXED_HEADER_LEN => None,
+        FIXED_HEADER_LEN_ROUNDTRIP => {
+            let mut ts = [0u64; 5];
+            for (i, t) in ts.iter_mut().enumerate() {
+                let at = pos + i * 8;
+                *t = u64::from_be_bytes(b[at..at + 8].try_into().expect("8 bytes"));
+            }
+            Some(ts)
+        }
+        _ => return Err(Error::BadHeaderLength(header_len)),
+    };
+    Ok(ParsedHeader {
+        seq: be_u32(b, 6),
+        flags: Flags(be_u32(b, 10)),
+        control_data: be_u32(b, 14),
+        payload_len: be_u32(b, 18) as usize,
+        topic,
+        reply_topic,
+        roundtrip,
+    })
 }
 
 /// A complete message: header plus payload.
@@ -335,6 +360,15 @@ impl FrameDecoder {
     /// The next complete frame, or `None` if more bytes are needed. After an
     /// error the stream is out of sync and the connection should be dropped.
     pub fn next_frame(&mut self) -> Result<Option<Frame>> {
+        Ok(self
+            .next_parts(Header::decode)?
+            .map(|(header, payload)| Frame { header, payload }))
+    }
+
+    fn next_parts<H>(
+        &mut self,
+        decode: impl FnOnce(&[u8]) -> Result<(H, usize)>,
+    ) -> Result<Option<(H, Bytes)>> {
         if self.buf.len() < PREAMBLE_LEN {
             return Ok(None);
         }
@@ -342,7 +376,7 @@ impl FrameDecoder {
         if self.buf.len() < header_len {
             return Ok(None);
         }
-        let (header, payload_len) = Header::decode(&self.buf)?;
+        let (header, payload_len) = decode(&self.buf)?;
         if payload_len > self.max_payload {
             return Err(Error::PayloadTooLarge {
                 len: payload_len,
@@ -355,7 +389,7 @@ impl FrameDecoder {
         }
         let mut frame = self.buf.split_to(total);
         let payload = frame.split_off(header_len).freeze();
-        Ok(Some(Frame { header, payload }))
+        Ok(Some((header, payload)))
     }
 }
 
